@@ -55,8 +55,27 @@ devices found and `Backend selected: Trtx { cuda_device_idx: 0 }`.
    Loading a cached engine skips the build entirely. Engines are cached only when every constant
    is refittable, so weight data never ends up in the cache.
 4. Tensors are CUDA device buffers. `dispatch` binds them by name, captures a CUDA graph per
-   distinct binding set and replays it on later calls. `write_tensor` synchronizes the stream
-   before it returns.
+   distinct binding set and replays it on later calls. `read_tensor` and `write_tensor`
+   synchronize the transfer stream before returning when given borrowed slices.
+   Transfers through registered host buffers are queued and return without waiting
+   for their CUDA completion event.
+
+For reusable host storage, call
+[`MLContext::rustnn_create_host_buffer`](https://rustnn.github.io/rustnn/api/rustnn/mlcontext/struct.MLContext.html#method.rustnn_create_host_buffer)
+with a byte length. TensorRT registers each nonempty allocation with CUDA once, and
+unregisters it before freeing the allocation when the last buffer clone is dropped. The
+registration retains the CUDA context, so a buffer may outlive its creating `MLContext`.
+Transfers require that original `MLContext`; another context rejects the buffer.
+
+Pass `&buffer` to the usual `read_tensor` and `write_tensor` methods. Access its bytes with
+`buffer.read()?` or `buffer.write()?`, releasing the guard before submitting a transfer.
+Host reads wait for device writes; host writes wait for device reads and writes. Buffer
+reuse for a conflicting device transfer can also wait for previous access. TensorRT
+retains pending buffers, reaps completed records on subsequent buffer transfers, and
+drains transfers before freeing device tensors at context shutdown. Deferred transfer
+errors surface when host access waits for completion. Ordinary slices remain supported and can be reused as soon as the
+transfer call returns. Other backends use ordinary host allocations and synchronous
+transfers through the same API.
 
 ## Options
 

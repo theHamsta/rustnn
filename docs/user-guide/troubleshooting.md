@@ -1,5 +1,12 @@
 # Troubleshooting
 
+Host buffers created with `rustnn_create_host_buffer` belong to one `MLContext`. A
+`HostBufferContextMismatch` error means a transfer used another context; create the buffer
+through the context performing the transfer. `HostBufferError` reports host-memory
+registration, synchronization or lock failures. When synchronization fails, host guards
+return an error without exposing the bytes. Release all host guards before submitting a
+transfer involving the same buffer, since submission needs exclusive access to its gate.
+
 Errors you are likely to meet, what causes them, and where to look. Error types are described
 in the [error reference](https://rustnn.github.io/rustnn/api/rustnn/error/); `RUST_LOG=debug` adds the backend's own log
 lines to most of these situations. CLI errors use indented causal chains, not execution stack

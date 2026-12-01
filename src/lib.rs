@@ -67,6 +67,26 @@
 //! # }
 //! ```
 //!
+//! For reusable host storage, create a [`host_buffer::HostBuffer`] with
+//! [`MLContext::rustnn_create_host_buffer`](mlcontext::MLContext::rustnn_create_host_buffer).
+//! The same tensor transfer methods accept slices and host buffers. Buffers belong to
+//! their creating context; clones share the allocation and host access guards.
+//!
+//! ```no_run
+//! # use rustnn::mlcontext::{MLContext, MLTensor};
+//! # fn transfer(context: &mut MLContext<'_>, tensor: &MLTensor) -> rustnn::error::Result<()> {
+//! let buffer = context.rustnn_create_host_buffer(tensor.rustnn_required_bytes())?;
+//! {
+//!     let mut bytes = buffer.write()?;
+//!     bytes.fill(0);
+//! } // Release host access before submitting a transfer.
+//! context.write_tensor(tensor, &buffer)?;
+//! context.read_tensor(tensor, &buffer)?;
+//! let bytes = buffer.read()?;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Diagnostics
 //!
 //! Library users install their own [`tracing`] subscriber, optionally filtered by
@@ -141,6 +161,7 @@ pub mod executors;
 pub mod graph;
 mod graph_recorder;
 pub mod graphviz;
+pub mod host_buffer;
 mod instrumentation;
 pub mod limits;
 pub mod loader;

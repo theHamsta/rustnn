@@ -19,11 +19,12 @@ use std::sync::LazyLock;
 use cudarc::driver::CudaSlice;
 use cudarc::driver::CudaStream;
 use cudarc::driver::{CudaContext, DriverError, result, sys};
-use cudarc::driver::{CudaEvent, DevicePtrMut};
+use cudarc::driver::{CudaEvent, DevicePtr, DevicePtrMut};
 use log::debug;
 use log::info;
 use log::trace;
 use log::warn;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use trtx::CudaEngine;
 use trtx::ExecutionContext;
@@ -43,6 +44,7 @@ use crate::error::Error;
 
 use crate::error::GraphBuilderError;
 use crate::graph::WeightsToHash;
+use crate::host_buffer::{Completion, HostBuffer};
 use crate::mlcontext::MLTensor;
 use crate::mlcontext::RustNNOptions;
 use crate::mlcontext::{ListDevices, MLOperand};
@@ -285,9 +287,80 @@ impl TrtxTensor {
     }
 }
 
+struct HostTransferCompletion {
+    event: CudaEvent,
+    stream: Arc<CudaStream>,
+    recorded: AtomicBool,
+}
+
+impl HostTransferCompletion {
+    fn new(stream: &Arc<CudaStream>) -> Result<Arc<Self>, DriverError> {
+        Ok(Arc::new(Self {
+            event: stream.context().new_event(None)?,
+            stream: stream.clone(),
+            recorded: AtomicBool::new(false),
+        }))
+    }
+
+    fn record(&self) -> Result<(), DriverError> {
+        self.event.record(&self.stream)?;
+        self.recorded.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn is_complete(&self) -> bool {
+        self.recorded.load(Ordering::Acquire) && self.event.try_is_complete().unwrap_or(false)
+    }
+}
+
+impl Completion for HostTransferCompletion {
+    fn is_complete(&self) -> bool {
+        HostTransferCompletion::is_complete(self)
+    }
+
+    fn wait(&self) -> crate::error::Result<()> {
+        let result = if self.recorded.load(Ordering::Acquire) {
+            self.event.synchronize()
+        } else {
+            // Submission may have failed after enqueueing a copy but before
+            // recording its event. Never expose or release those bytes early.
+            self.stream.synchronize()
+        };
+        result.map_err(|source| Error::HostBufferError {
+            source: source.into(),
+        })
+    }
+}
+
+struct PendingHostTransfer {
+    _buffer: HostBuffer,
+    completion: Arc<HostTransferCompletion>,
+}
+
+#[derive(Default)]
+struct PendingHostTransfers(Vec<PendingHostTransfer>);
+
+impl PendingHostTransfers {
+    fn reap(&mut self) {
+        self.0.retain(|transfer| !transfer.completion.is_complete());
+    }
+}
+
+impl Drop for PendingHostTransfers {
+    fn drop(&mut self) {
+        for transfer in &self.0 {
+            if let Err(error) = transfer.completion.wait() {
+                warn!("Failed to finish CUDA host transfer during context shutdown: {error}");
+            }
+        }
+    }
+}
+
 pub(crate) struct TrtxContext<'context> {
     cuda_ctx: Arc<CudaContext>,
     device_cache_id: String,
+    // Field drop order is significant: finish transfers before freeing tensors.
+    host_transfers: PendingHostTransfers,
     tensors: Vec<TrtxTensor>,
     events: Vec<CudaEvent>,
     runtime: Arc<Mutex<trtx::Runtime<'context>>>,
@@ -331,6 +404,7 @@ impl<'context> TrtxContext<'context> {
         Ok(Self {
             cuda_ctx,
             device_cache_id,
+            host_transfers: PendingHostTransfers::default(),
             tensors: vec![],
             events: vec![],
             runtime,
@@ -703,8 +777,92 @@ impl<'context, 'builder> MLBackendBuilder<'context, 'builder> for TrtxBuilder<'c
 
 #[allow(unused_variables)]
 impl<'context> MLBackendContext<'context> for TrtxContext<'context> {
+    fn register_host_buffer(
+        &mut self,
+        data: &mut [u8],
+    ) -> crate::error::Result<Option<crate::host_buffer::UnregisterCallback>> {
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let mut register = || -> Result<(), DriverError> {
+            self.cuda_ctx.bind_to_thread()?;
+            // SAFETY: HostBuffer keeps this fixed-size allocation alive and at the
+            // same address until its unregister callback runs before deallocation.
+            unsafe { sys::cuMemHostRegister_v2(data.as_mut_ptr().cast(), data.len(), 0) }.result()
+        };
+        register().map_err(|source| Error::HostBufferError {
+            source: source.into(),
+        })?;
+        let cuda_ctx = self.cuda_ctx.clone();
+        Ok(Some(Box::new(move |data| {
+            let mut unregister = || -> Result<(), DriverError> {
+                cuda_ctx.bind_to_thread()?;
+                // SAFETY: This is the original registered pointer. HostBuffer
+                // waits for pending access before invoking this callback once.
+                unsafe { sys::cuMemHostUnregister(data.as_mut_ptr().cast()) }.result()
+            };
+            if let Err(error) = unregister() {
+                warn!("Failed to unregister CUDA host buffer: {error}");
+            }
+        })))
+    }
+
     fn accelerated(&self) -> bool {
         true
+    }
+
+    fn read_host_buffer(
+        &mut self,
+        tensor: &MLTensor,
+        buffer: &HostBuffer,
+    ) -> crate::error::Result<()> {
+        self.host_transfers.reap();
+        let cuda_tensor = &self.tensors[tensor.id];
+        let stream = &cuda_tensor.stream;
+        stream.context().bind_to_thread()?;
+        let completion =
+            HostTransferCompletion::new(stream).to_read_tensor_result(|| tensor.clone())?;
+        self.host_transfers.0.push(PendingHostTransfer {
+            _buffer: buffer.clone(),
+            completion: completion.clone(),
+        });
+        buffer.device_write_with_completion(completion.clone(), |data| {
+            let (src, _record_src) = cuda_tensor.memory.device_ptr(stream);
+            // SAFETY: HostBuffer owns registered, fixed-address storage, blocks
+            // conflicting host access, and retains completion even on failure.
+            // The context retains both the buffer and device tensor until done.
+            // Bypass cudarc's HostSlice guard, which synchronizes ordinary slices
+            // on drop, while retaining its device allocation event tracking.
+            unsafe { result::memcpy_dtoh_async(data, src, stream.cu_stream()) }
+                .to_read_tensor_result(|| tensor.clone())?;
+            completion.record().to_read_tensor_result(|| tensor.clone())
+        })
+    }
+
+    fn write_host_buffer(
+        &mut self,
+        tensor: &MLTensor,
+        buffer: &HostBuffer,
+    ) -> crate::error::Result<()> {
+        self.host_transfers.reap();
+        let cuda_tensor = &mut self.tensors[tensor.id];
+        let stream = &cuda_tensor.stream;
+        stream.context().bind_to_thread()?;
+        let completion =
+            HostTransferCompletion::new(stream).to_write_tensor_result(|| tensor.clone())?;
+        self.host_transfers.0.push(PendingHostTransfer {
+            _buffer: buffer.clone(),
+            completion: completion.clone(),
+        });
+        buffer.device_read_with_completion(completion.clone(), |data| {
+            let (dst, _record_dst) = cuda_tensor.memory.device_ptr_mut(stream);
+            // SAFETY: Same ownership and access guarantees as read_host_buffer.
+            unsafe { result::memcpy_htod_async(dst, data, stream.cu_stream()) }
+                .to_write_tensor_result(|| tensor.clone())?;
+            completion
+                .record()
+                .to_write_tensor_result(|| tensor.clone())
+        })
     }
 
     fn create_builder<'builder>(
@@ -917,7 +1075,9 @@ impl<'context> MLBackendContext<'context> for TrtxContext<'context> {
         }
         graph.inference_count = graph.inference_count.saturating_add(1);
         let inference_done = inference_stream.record_event(None).to_dispatch_result()?;
-        for tensor in outputs.values() {
+        // A later upload must not overwrite an input while inference still reads
+        // it. Downloads likewise follow inference writes to output tensors.
+        for tensor in inputs.values().chain(outputs.values()) {
             let cuda_tensor = &mut self.tensors[tensor.id];
             cuda_tensor
                 .stream
@@ -1037,6 +1197,109 @@ impl ListDevices for TrtxContext<'_> {
 mod tests {
     use crate::mlcontext::{MLBackendContext, MLTensorDescriptor};
     use crate::{backends::trtx::TrtxContext, mlcontext::ListDevices};
+
+    fn host_transfer_returns_before_completion(upload: bool) {
+        use crate::host_buffer::HostBuffer;
+        use cudarc::driver::sys;
+        use std::ffi::c_void;
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        use std::time::Duration;
+
+        type Gate = (Mutex<bool>, Condvar);
+        unsafe extern "C" fn wait_for_release(data: *mut c_void) {
+            // SAFETY: Exactly one CUDA callback owns this Box. It performs no
+            // CUDA calls and only waits for the test thread to release its gate.
+            let gate = unsafe { Box::from_raw(data.cast::<Arc<Gate>>()) };
+            let released = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            drop(
+                gate.1
+                    .wait_while(released, |released| !*released)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+        }
+
+        let Some(device) = TrtxContext::list_devices().first().copied() else {
+            return;
+        };
+        let mut context = TrtxContext::new(*device.as_trtx_device().unwrap(), None).unwrap();
+        let descriptor =
+            MLTensorDescriptor::new(crate::operator_enums::MLOperandDataType::Uint8, vec![16])
+                .to_readable()
+                .to_writable();
+        let tensor = context.create_tensor(&descriptor).unwrap();
+        context.write_tensor(&tensor, &[3; 16]).unwrap();
+        let mut data = vec![7; 16].into_boxed_slice();
+        let unregister = context.register_host_buffer(&mut data).unwrap();
+        let buffer = HostBuffer::new(Arc::new(()), data, unregister);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let callback = Box::into_raw(Box::new(gate.clone()));
+        // SAFETY: The callback owns its Box until invocation and the gate is
+        // released below even when the transfer unexpectedly blocks.
+        let status = unsafe {
+            sys::cuLaunchHostFunc(
+                context.tensors[tensor.id].stream.cu_stream(),
+                Some(wait_for_release),
+                callback.cast(),
+            )
+        };
+        if status != sys::CUresult::CUDA_SUCCESS {
+            // SAFETY: CUDA did not take ownership on submission failure.
+            drop(unsafe { Box::from_raw(callback) });
+            panic!("Could not enqueue test gate: {status:?}");
+        }
+        let (sender, receiver) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = if upload {
+                context.write_host_buffer(&tensor, &buffer)
+            } else {
+                context.read_host_buffer(&tensor, &buffer)
+            };
+            let pending = context
+                .host_transfers
+                .0
+                .last()
+                .is_some_and(|transfer| !transfer.completion.is_complete());
+            // Dropping the caller's upload handle must not wait or free storage:
+            // the backend's transfer record still owns the allocation.
+            let buffer = if upload {
+                drop(buffer);
+                None
+            } else {
+                Some(buffer)
+            };
+            sender
+                .send((context, tensor, buffer, result, pending))
+                .unwrap();
+        });
+        let returned = receiver.recv_timeout(Duration::from_secs(10));
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        worker.join().unwrap();
+        let (mut context, tensor, buffer, result, pending) =
+            returned.expect("registered host transfer synchronized the blocked CUDA stream");
+        result.unwrap();
+        assert!(
+            pending,
+            "transfer must still be pending behind the test gate"
+        );
+        if upload {
+            let mut output = [0; 16];
+            context.read_tensor(&tensor, &mut output).unwrap();
+            assert_eq!(output, [7; 16]);
+        } else {
+            assert_eq!(&*buffer.unwrap().read().unwrap(), &[3; 16]);
+        }
+    }
+
+    #[test]
+    fn registered_upload_returns_before_cuda_completion() {
+        host_transfer_returns_before_completion(true);
+    }
+
+    #[test]
+    fn registered_download_returns_before_cuda_completion() {
+        host_transfer_returns_before_completion(false);
+    }
 
     #[test]
     fn test_context_creation() {

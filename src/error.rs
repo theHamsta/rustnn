@@ -271,6 +271,17 @@ pub fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 #[derive(Debug, Error)]
 #[allow(missing_docs)]
 pub enum Error {
+    /// Host allocation registration, synchronization or locking failed.
+    /// Bytes remain inaccessible when synchronization fails.
+    #[error("Host buffer error: {source}")]
+    HostBufferError {
+        source: Box<dyn std::error::Error + Sync + Send>,
+    },
+
+    /// A host buffer was passed to a context other than the one that created it.
+    #[error("Host buffer belongs to a different MLContext")]
+    HostBufferContextMismatch,
+
     /// No backend matched the requested hints; `reason` retains discovery and runtime failures.
     #[error("No backend is available for context creation: {reason}")]
     NoBackendAvailable {

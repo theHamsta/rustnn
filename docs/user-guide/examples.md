@@ -8,7 +8,7 @@ fast.
 
 | Program | What it shows | Run |
 |---|---|---|
-| `fast_style_transfer_builder_api.rs` | Builds the fast style transfer network with the builder API (`conv2d`, `conv_transpose2d`, instance normalization with a fallback composed from reductions, `pad`), downloads the weights from the WebNN test-data repository, and pipelines inferences over pre-allocated tensors | `cargo run --release --features native-examples,onnx-runtime --example fast_style_transfer_builder_api -- --input photo.jpg --output styled.png` |
+| `fast_style_transfer_builder_api.rs` | Builds the fast style transfer network with the builder API (`conv2d`, `conv_transpose2d`, instance normalization with a fallback composed from reductions, `pad`), downloads the weights from the WebNN test-data repository, and pipelines uploads, inference and downloads using reusable tensors and host buffers | `cargo run --release --features native-examples,onnx-runtime --example fast_style_transfer_builder_api -- --input photo.jpg --output styled.png` |
 | `smollm_mlcontext.rs` | Text generation with SmolLM-135M from an onnx2webnn export: loads `.webnn` plus weights, uses dynamic tensor shapes for the KV cache (`rustnn_set_tensor_capacity`, `rustnn_resize_tensor`) and a tokenizer | `cargo run --release --features native-examples,onnx-runtime,dynamic-inputs --example smollm_mlcontext -- --model model.webnn --tokenizer tokenizer.json --max-new-tokens 32` |
 | `smollm2_coreml.rs` | SmolLM2-135M-Instruct on Core ML from the Hugging Face checkpoint: authors the quantized float16 decode graph with the builder API, carries the key/value window as an `MLState`, and reports build time, decode rate, memory and a token hash; `smollm2_coreml_device.rs` is the same program as a static library for the iOS and watchOS app host. See [SmolLM2 on Apple devices](smollm2-on-apple-devices.md) | `cargo run --release --no-default-features --features native-examples,coreml-runtime,coreml-export,dynamic-inputs --example smollm2_coreml -- --checkpoint smollm2 --bundle smollm2-bundle` |
 | `resnet50_webnn_rust.rs` | ResNet-50 classification and a latency benchmark from a `.webnn` export, with ImageNet preprocessing of a JPEG or PNG input | `cargo run --release --features onnx-runtime --example resnet50_webnn_rust -- --model resnet50_Opset16.webnn --input cat.jpg --labels examples/imagenet_classes.txt --bench` |
@@ -109,6 +109,20 @@ input and output maps.
 Compile once, then loop over `write_tensor`, `dispatch` and `read_tensor`. Tensors are
 allocated once as well; the backend keeps them on the device between dispatches. For pipelining
 several inferences with separate tensor sets see `examples/fast_style_transfer_builder_api.rs`.
+
+The style-transfer example uses three slots, each with input/output tensors and host
+buffers created by `rustnn_create_host_buffer`. It queues an upload, inference and
+download for each slot, then waits for a slot's download before reusing it. TensorRT
+registers host memory with CUDA and defers transfers, allowing copies for one slot to
+overlap inference for another. Other backends keep their synchronous transfer behavior.
+`--disable-pipelining` uses one slot and waits after every inference; both modes save
+the final result. For example, with the TensorRT runtime on the library search path:
+
+```bash
+cargo run --release --features native-examples,trtx-runtime \
+  --example fast_style_transfer_builder_api -- \
+  --input examples/images/test.jpg --output styled.png --num-inferences 100
+```
 
 ### Save and reload a graph
 

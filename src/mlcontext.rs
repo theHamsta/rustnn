@@ -21,9 +21,14 @@ use crate::backends::trtx::TrtxGraph;
 use crate::error::Error;
 use crate::error::Result;
 use crate::graph::{Dimension, Operand, get_static_or_max_size};
+use crate::host_buffer::UnregisterCallback;
+pub use crate::host_buffer::{
+    HostBuffer, IntoReadBuffer, IntoWriteBuffer, ReadBuffer, WriteBuffer,
+};
 use crate::mlgraphbuilder::get_operand;
 use crate::operator_options::OperandIndex;
 use crate::runtime_checks::{RuntimeShapeState, TensorKind};
+use std::sync::Arc;
 
 use crate::backends::cann::CannContext;
 use crate::backends::coreml::CoremlContext;
@@ -125,6 +130,25 @@ pub(crate) trait MLBackendContext<'context>: std::fmt::Debug + Send + Sync {
         inputs: &MLNamedTensors,
         outputs: &MLNamedTensors,
     ) -> Result<()>;
+
+    /// Optional registration, retained by the host allocation until final drop.
+    fn register_host_buffer(&mut self, data: &mut [u8]) -> Result<Option<UnregisterCallback>> {
+        Ok(None)
+    }
+
+    fn read_host_buffer(&mut self, tensor: &MLTensor, buffer: &HostBuffer) -> Result<()> {
+        buffer.device_write(|data| {
+            self.read_tensor(tensor, data)?;
+            Ok(None)
+        })
+    }
+
+    fn write_host_buffer(&mut self, tensor: &MLTensor, buffer: &HostBuffer) -> Result<()> {
+        buffer.device_read(|data| {
+            self.write_tensor(tensor, data)?;
+            Ok(None)
+        })
+    }
 }
 
 pub(crate) trait MLBackendBuilder<'context, 'builder>: std::fmt::Debug + Send {
@@ -630,6 +654,8 @@ impl MLTensorDescriptor {
 // TODO: this is wrong. must be 'context and `for <'builder>` to be valid for each builder lifetime (multiple children!)
 #[derive(Debug)]
 pub struct MLContext<'context> {
+    // Identity survives context moves and cannot be reused while a buffer retains it.
+    pub(crate) host_buffer_context: Arc<()>,
     pub(crate) backend: Box<dyn MLBackendContext<'context> + 'context>,
     pub(crate) device: BackendDevice,
     pub(crate) bypass_allowed_data_types_checks: bool,
@@ -691,6 +717,7 @@ impl<'context> MLContext<'context> {
             ),
         };
         Ok(Self {
+            host_buffer_context: Arc::new(()),
             backend,
             device,
             bypass_allowed_data_types_checks: options.bypass_allowed_data_types_checks,
@@ -711,6 +738,7 @@ impl<'context> MLContext<'context> {
             BackendDevice::BurnCpu => todo!(),
         };
         Ok(Self {
+            host_buffer_context: Arc::new(()),
             backend,
             device,
             bypass_allowed_data_types_checks: false,
@@ -759,6 +787,25 @@ impl<'context> MLContext<'context> {
         let tensor = self.backend.create_tensor(descriptor)?;
         tracing::debug!(tensor_id = tensor.id);
         Ok(tensor)
+    }
+
+    /// Allocate a zeroed, fixed-size host buffer for this context (rustnn extension).
+    ///
+    /// `byte_length` is in bytes; use [`MLTensor::rustnn_required_bytes`] to size a
+    /// buffer for a tensor, including packed 4-bit data. TensorRT registers nonempty
+    /// allocations with CUDA until the last buffer clone is dropped. Other backends
+    /// use ordinary host memory. Registration failures return [`Error::HostBufferError`].
+    ///
+    /// Buffers may outlive their context, but passing one to another context returns
+    /// [`Error::HostBufferContextMismatch`]. Host access needs no context reference.
+    pub fn rustnn_create_host_buffer(&mut self, byte_length: usize) -> Result<HostBuffer> {
+        let mut data = vec![0; byte_length].into_boxed_slice();
+        let unregister = self.backend.register_host_buffer(&mut data)?;
+        Ok(HostBuffer::new(
+            self.host_buffer_context.clone(),
+            data,
+            unregister,
+        ))
     }
 
     /// Not implemented: dropping the context releases it. <https://www.w3.org/TR/webnn/#api-mlcontext-destroy>
@@ -823,78 +870,95 @@ impl<'context> MLContext<'context> {
         todo!()
     }
 
-    /// Copy a readable tensor into `array`; `array` must hold exactly
-    /// [`MLTensor::rustnn_required_bytes`] bytes. <https://www.w3.org/TR/webnn/#api-mlcontext-readtensor>
-    //async
-    #[tracing::instrument(
-        skip_all,
-        err,
-        level = "debug",
-        fields(
-            tensor_id = tensor.id,
-            data_type = ?tensor.data_type(),
-            shape = ?tensor.shape(),
-            bytes = std::mem::size_of_val(array),
-        )
-    )]
-    pub fn read_tensor<T: bytemuck::Pod>(
+    /// Copy a readable tensor into a typed slice or a context-associated host buffer.
+    ///
+    /// The destination must hold exactly [`MLTensor::rustnn_required_bytes`] bytes.
+    /// Borrowed slices are ready when this method returns. Host buffer access goes
+    /// through [`HostBuffer::read`] or [`HostBuffer::write`], which synchronize with
+    /// conflicting device work. TensorRT queues host buffer transfers; other
+    /// backends finish the transfer before returning.
+    /// A buffer from another context returns [`Error::HostBufferContextMismatch`].
+    /// <https://www.w3.org/TR/webnn/#api-mlcontext-readtensor>
+    #[tracing::instrument(skip_all, err, level = "debug", fields(
+        tensor_id = tensor.id, data_type = ?tensor.data_type(), shape = ?tensor.shape(),
+        bytes = tracing::field::Empty,
+    ))]
+    pub fn read_tensor<'a>(
         &mut self,
         tensor: &MLTensor,
-        array: &mut [T],
+        destination: impl IntoReadBuffer<'a>,
     ) -> Result<()> {
-        trace!(
-            "Read {} bytes from tensor {tensor:?}",
-            std::mem::size_of_val(array)
-        );
+        let destination = destination.into_read_buffer();
+        let byte_length = match &destination {
+            ReadBuffer::Borrowed(data) => data.len(),
+            ReadBuffer::Shared(buffer) => {
+                buffer.validate_context(&self.host_buffer_context)?;
+                buffer.len()
+            }
+        };
+        tracing::Span::current().record("bytes", byte_length);
+        trace!("Read {byte_length} bytes from tensor {tensor:?}");
         if !tensor.readable() {
             return Err(Error::ReadToNonReadableTensor {
                 tensor: tensor.clone(),
             });
         }
-        if tensor.rustnn_required_bytes() != std::mem::size_of_val(array) {
+        if tensor.rustnn_required_bytes() != byte_length {
             return Err(Error::WrongReadSize {
-                read_size: std::mem::size_of_val(array),
+                read_size: byte_length,
                 required_size: tensor.rustnn_required_bytes(),
                 tensor: tensor.clone(),
             });
         }
-        self.backend
-            .read_tensor(tensor, bytemuck::cast_slice_mut(array))
+        match destination {
+            ReadBuffer::Borrowed(data) => self.backend.read_tensor(tensor, data),
+            ReadBuffer::Shared(buffer) => self.backend.read_host_buffer(tensor, &buffer),
+        }
     }
 
-    /// Copy `array` into a writable tensor; `array` must hold exactly
-    /// [`MLTensor::rustnn_required_bytes`] bytes. <https://www.w3.org/TR/webnn/#api-mlcontext-writetensor>
-    //async
-    #[tracing::instrument(
-        skip_all,
-        err,
-        level = "debug",
-        fields(
-            tensor_id = tensor.id,
-            data_type = ?tensor.data_type(),
-            shape = ?tensor.shape(),
-            bytes = std::mem::size_of_val(array),
-        )
-    )]
-    pub fn write_tensor<T: bytemuck::Pod>(&mut self, tensor: &MLTensor, array: &[T]) -> Result<()> {
-        trace!(
-            "Write {} bytes to tensor {tensor:?}",
-            std::mem::size_of_val(array)
-        );
+    /// Copy a typed slice or context-associated host buffer into a writable tensor.
+    ///
+    /// The source must hold exactly [`MLTensor::rustnn_required_bytes`] bytes.
+    /// Borrowed slices can be reused when this method returns. Host buffer mutation
+    /// goes through [`HostBuffer::write`], which synchronizes with device work.
+    /// TensorRT queues host buffer transfers; other backends finish them before
+    /// returning. A buffer from another context returns [`Error::HostBufferContextMismatch`].
+    /// <https://www.w3.org/TR/webnn/#api-mlcontext-writetensor>
+    #[tracing::instrument(skip_all, err, level = "debug", fields(
+        tensor_id = tensor.id, data_type = ?tensor.data_type(), shape = ?tensor.shape(),
+        bytes = tracing::field::Empty,
+    ))]
+    pub fn write_tensor<'a>(
+        &mut self,
+        tensor: &MLTensor,
+        source: impl IntoWriteBuffer<'a>,
+    ) -> Result<()> {
+        let source = source.into_write_buffer();
+        let byte_length = match &source {
+            WriteBuffer::Borrowed(data) => data.len(),
+            WriteBuffer::Shared(buffer) => {
+                buffer.validate_context(&self.host_buffer_context)?;
+                buffer.len()
+            }
+        };
+        tracing::Span::current().record("bytes", byte_length);
+        trace!("Write {byte_length} bytes to tensor {tensor:?}");
         if !tensor.writable() {
             return Err(Error::WriteToNonWritableTensor {
                 tensor: tensor.clone(),
             });
         }
-        if tensor.rustnn_required_bytes() != std::mem::size_of_val(array) {
+        if tensor.rustnn_required_bytes() != byte_length {
             return Err(Error::WrongWriteSize {
-                write_size: std::mem::size_of_val(array),
+                write_size: byte_length,
                 required_size: tensor.rustnn_required_bytes(),
                 tensor: tensor.clone(),
             });
         }
-        self.backend
-            .write_tensor(tensor, bytemuck::cast_slice(array))
+        match source {
+            WriteBuffer::Borrowed(data) => self.backend.write_tensor(tensor, data),
+            WriteBuffer::Shared(buffer) => self.backend.write_host_buffer(tensor, &buffer),
+        }
     }
 
     /// Change the active shape of a tensor (rustnn extension for graphs built with
@@ -959,6 +1023,7 @@ mod test {
     #[test]
     fn capacity_shrink_is_rejected_before_calling_any_backend() {
         let mut context = MLContext {
+            host_buffer_context: Arc::new(()),
             bypass_allowed_data_types_checks: false,
             allow_int4_uint4: false,
             // All mutation methods panic, so reaching it would fail this test.
@@ -1013,6 +1078,7 @@ mod test {
     #[test]
     fn capacity_overflow_is_rejected_before_calling_any_backend() {
         let mut context = MLContext {
+            host_buffer_context: Arc::new(()),
             bypass_allowed_data_types_checks: false,
             allow_int4_uint4: false,
             backend: Box::new(crate::backends::DisabledContext {}),
@@ -1036,6 +1102,7 @@ mod test {
     fn backend_statistics_are_optional() {
         // This backend uses the default trait method, without a runtime dependency.
         let context = MLContext {
+            host_buffer_context: Arc::new(()),
             bypass_allowed_data_types_checks: false,
             allow_int4_uint4: false,
             backend: Box::new(crate::backends::DisabledContext {}),
