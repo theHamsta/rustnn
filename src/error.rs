@@ -273,6 +273,8 @@ pub fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 pub enum Error {
     /// Host allocation registration, synchronization or locking failed.
     /// Bytes remain inaccessible when synchronization fails.
+    /// If a deferred transfer cannot record its event, conflicting device reuse
+    /// requires acquiring and releasing a host write guard to drain prior work.
     #[error("Host buffer error: {source}")]
     HostBufferError {
         source: Box<dyn std::error::Error + Sync + Send>,

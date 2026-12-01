@@ -6,6 +6,8 @@ through the context performing the transfer. `HostBufferError` reports host-memo
 registration, synchronization or lock failures. When synchronization fails, host guards
 return an error without exposing the bytes. Release all host guards before submitting a
 transfer involving the same buffer, since submission needs exclusive access to its gate.
+An error reporting an unrecorded transfer event requires acquiring and releasing
+`buffer.write()?` before retrying a conflicting transfer.
 
 Errors you are likely to meet, what causes them, and where to look. Error types are described
 in the [error reference](https://rustnn.github.io/rustnn/api/rustnn/error/); `RUST_LOG=debug` adds the backend's own log

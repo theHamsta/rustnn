@@ -7,21 +7,32 @@
 //! Create buffers with [`MLContext::rustnn_create_host_buffer`](crate::mlcontext::MLContext::rustnn_create_host_buffer).
 //! Clones share a fixed allocation. Host reads wait for device writes; host writes wait
 //! for all device access. TensorRT registers the allocation with CUDA and queues
-//! transfers without waiting. Other backends complete transfers synchronously.
+//! transfers without waiting. Conflicting TensorRT transfers are ordered by device
+//! events; host guards synchronize on the CPU. Other backends complete transfers
+//! synchronously.
 
-use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::{any::Any, cell::UnsafeCell, fmt};
 
 use crate::error::{Error, Result};
 
 /// Completion notification must not acquire any buffer locks.
-pub(crate) trait Completion: Send + Sync {
+pub(crate) trait Completion: Any + Send + Sync {
     fn wait(&self) -> Result<()>;
 
     /// True only when successful completion is known without blocking.
     fn is_complete(&self) -> bool {
         false
+    }
+}
+
+/// Establish a dependency in the submitting device queue. Synchronous queues
+/// may use the default host wait; asynchronous backends override it.
+#[cfg(any(feature = "trtx-runtime", test))]
+pub(crate) trait TransferQueue {
+    fn wait_for(&self, completion: &dyn Completion) -> Result<()> {
+        completion.wait()
     }
 }
 
@@ -41,14 +52,43 @@ struct PendingAccess {
 }
 
 struct Storage {
-    data: Box<[u8]>,
+    // Device writes are interior mutations. Submission must not create Rust
+    // references to these bytes while earlier device accesses are still active.
+    data: Box<[UnsafeCell<u8>]>,
     unregister: Option<UnregisterCallback>,
+}
+
+// SAFETY: Allocation metadata never changes. Host references are exposed only
+// under the admission gate after conflicting device operations finish. Deferred
+// submissions use raw pointers and order conflicting device accesses in queues.
+unsafe impl Sync for Storage {}
+
+impl Storage {
+    fn as_ptr(&self) -> *mut u8 {
+        UnsafeCell::raw_get(self.data.as_ptr())
+    }
+
+    /// Caller holds host read access and has waited for device writes.
+    unsafe fn host_slice(&self) -> &[u8] {
+        // SAFETY: The caller guarantees that no device or host can write the
+        // allocation while this reference exists. UnsafeCell<u8> has u8 layout.
+        unsafe { std::slice::from_raw_parts(self.as_ptr(), self.data.len()) }
+    }
+
+    /// Caller holds exclusive host access and has waited for all device access.
+    unsafe fn host_slice_mut(&mut self) -> &mut [u8] {
+        // SAFETY: The caller guarantees exclusive access for the reference's
+        // lifetime, and the allocation is fixed-size and initialized.
+        unsafe { std::slice::from_raw_parts_mut(self.as_ptr(), self.data.len()) }
+    }
 }
 
 impl Drop for Storage {
     fn drop(&mut self) {
         if let Some(unregister) = self.unregister.take() {
-            unregister(&mut self.data);
+            // SAFETY: HostBufferInner waits for all pending access before storage
+            // is dropped, or leaks storage and the callback if completion fails.
+            unregister(unsafe { self.host_slice_mut() });
         }
     }
 }
@@ -90,6 +130,8 @@ impl Drop for HostBufferInner {
 /// Clones share access restrictions. A buffer may outlive its context, but transfers
 /// require the original context. Drop host guards before submitting another transfer
 /// involving the same buffer, since submission requires exclusive access to its gate.
+/// TensorRT enqueues event dependencies between conflicting transfers without waiting
+/// on the CPU. Reads of the same host allocation by the device may run concurrently.
 #[derive(Clone)]
 pub struct HostBuffer {
     inner: Arc<HostBufferInner>,
@@ -110,7 +152,9 @@ pub struct HostBufferReadGuard<'a>(RwLockReadGuard<'a, Storage>);
 impl Deref for HostBufferReadGuard<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.0.data
+        // SAFETY: Constructing this guard waited for device writes, and its
+        // admission gate prevents new submissions until all host guards drop.
+        unsafe { self.0.host_slice() }
     }
 }
 
@@ -120,13 +164,15 @@ pub struct HostBufferWriteGuard<'a>(RwLockWriteGuard<'a, Storage>);
 impl Deref for HostBufferWriteGuard<'_> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.0.data
+        // SAFETY: This guard holds exclusive access after all device work ends.
+        unsafe { self.0.host_slice() }
     }
 }
 
 impl DerefMut for HostBufferWriteGuard<'_> {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.0.data
+        // SAFETY: This guard holds exclusive access after all device work ends.
+        unsafe { self.0.host_slice_mut() }
     }
 }
 
@@ -136,6 +182,10 @@ impl HostBuffer {
         data: Box<[u8]>,
         unregister: Option<UnregisterCallback>,
     ) -> Self {
+        // SAFETY: UnsafeCell<u8> has exactly u8's layout and alignment. Retyping
+        // the allocation preserves its address, bytes and deallocation layout,
+        // including any existing backend host-memory registration.
+        let data = unsafe { Box::from_raw(Box::into_raw(data) as *mut [UnsafeCell<u8>]) };
         Self {
             inner: Arc::new(HostBufferInner {
                 context,
@@ -222,7 +272,8 @@ impl HostBuffer {
     ) -> Result<()> {
         let storage = self.inner.storage.write().map_err(lock_error)?;
         self.wait(Access::Read)?;
-        if let Some(completion) = submit(&storage.data)? {
+        // SAFETY: The gate is exclusive and all earlier device writes finished.
+        if let Some(completion) = submit(unsafe { storage.host_slice() })? {
             self.inner
                 .pending
                 .lock()
@@ -242,7 +293,8 @@ impl HostBuffer {
     ) -> Result<()> {
         let mut storage = self.inner.storage.write().map_err(lock_error)?;
         self.wait(Access::Write)?;
-        if let Some(completion) = submit(&mut storage.data)? {
+        // SAFETY: The gate is exclusive and all earlier device accesses finished.
+        if let Some(completion) = submit(unsafe { storage.host_slice_mut() })? {
             self.inner
                 .pending
                 .lock()
@@ -253,42 +305,75 @@ impl HostBuffer {
         Ok(())
     }
 
-    /// Publish completion before enqueueing, including when submission fails or
-    /// unwinds after partially submitting work. The completion must then wait for
-    /// any work actually submitted, even if its event could not be recorded.
-    #[cfg(feature = "trtx-runtime")]
-    pub(crate) fn device_read_with_completion(
+    /// Order device access through queue dependencies, without creating host
+    /// references or waiting on the CPU. Submission must record the completion
+    /// on success; on error or unwind it must still cover any partially queued
+    /// work. Backends retain the buffer and device resources until completion.
+    #[cfg(any(feature = "trtx-runtime", test))]
+    fn submit_device(
         &self,
+        access: Access,
+        queue: &dyn TransferQueue,
         completion: Arc<dyn Completion>,
-        submit: impl FnOnce(&[u8]) -> Result<()>,
+        submit: impl FnOnce(*mut u8, usize) -> Result<()>,
     ) -> Result<()> {
         let storage = self.inner.storage.write().map_err(lock_error)?;
-        self.wait(Access::Read)?;
-        self.inner
-            .pending
-            .lock()
-            .map_err(lock_error)?
-            .device_reads
-            .push(completion);
-        submit(&storage.data)
+        let dependencies = {
+            let mut pending = self.inner.pending.lock().map_err(lock_error)?;
+            pending.device_reads.retain(|c| !c.is_complete());
+            pending.device_writes.retain(|c| !c.is_complete());
+            let mut dependencies = pending.device_writes.clone();
+            if access == Access::Write {
+                dependencies.extend(pending.device_reads.iter().cloned());
+            }
+            dependencies
+        };
+        // Insert waits before publishing the new completion, so the queue cannot
+        // accidentally depend on its own unrecorded event. No metadata lock is
+        // held during backend calls; the admission gate excludes new accesses.
+        for dependency in dependencies {
+            queue.wait_for(dependency.as_ref())?;
+        }
+        {
+            let mut pending = self.inner.pending.lock().map_err(lock_error)?;
+            match access {
+                Access::Read => pending.device_reads.push(completion.clone()),
+                Access::Write => pending.device_writes.push(completion.clone()),
+            }
+        }
+        // Publish before enqueueing, including for errors after partial work.
+        // Raw pointers deliberately avoid creating slices before queued waits
+        // have executed on the device.
+        submit(storage.as_ptr(), self.len())?;
+        if access == Access::Write {
+            let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            // A successful writer's event transitively covers the prior writer
+            // and all preceding reads. Failed submissions retain the old frontier.
+            pending.device_reads.clear();
+            pending.device_writes.clear();
+            pending.device_writes.push(completion);
+        }
+        Ok(())
     }
 
-    /// Download counterpart of `device_read_with_completion`.
-    #[cfg(feature = "trtx-runtime")]
+    #[cfg(any(feature = "trtx-runtime", test))]
+    pub(crate) fn device_read_with_completion(
+        &self,
+        queue: &dyn TransferQueue,
+        completion: Arc<dyn Completion>,
+        submit: impl FnOnce(*const u8, usize) -> Result<()>,
+    ) -> Result<()> {
+        self.submit_device(Access::Read, queue, completion, |ptr, len| submit(ptr, len))
+    }
+
+    #[cfg(any(feature = "trtx-runtime", test))]
     pub(crate) fn device_write_with_completion(
         &self,
+        queue: &dyn TransferQueue,
         completion: Arc<dyn Completion>,
-        submit: impl FnOnce(&mut [u8]) -> Result<()>,
+        submit: impl FnOnce(*mut u8, usize) -> Result<()>,
     ) -> Result<()> {
-        let mut storage = self.inner.storage.write().map_err(lock_error)?;
-        self.wait(Access::Write)?;
-        self.inner
-            .pending
-            .lock()
-            .map_err(lock_error)?
-            .device_writes
-            .push(completion);
-        submit(&mut storage.data)
+        self.submit_device(Access::Write, queue, completion, submit)
     }
 }
 
@@ -415,6 +500,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestCompletion {
+        id: usize,
         waits: AtomicUsize,
         fail: AtomicBool,
         complete: AtomicBool,
@@ -438,6 +524,137 @@ mod tests {
 
     fn buffer() -> HostBuffer {
         HostBuffer::new(Arc::new(()), vec![0; 4].into_boxed_slice(), None)
+    }
+
+    #[derive(Default)]
+    struct TestQueue {
+        dependencies: Mutex<Vec<usize>>,
+        fail: AtomicBool,
+    }
+
+    impl TransferQueue for TestQueue {
+        fn wait_for(&self, completion: &dyn Completion) -> Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(Error::HostBufferError {
+                    source: "test queue wait failure".into(),
+                });
+            }
+            let completion = (completion as &dyn Any)
+                .downcast_ref::<TestCompletion>()
+                .unwrap();
+            self.dependencies.lock().unwrap().push(completion.id);
+            Ok(())
+        }
+    }
+
+    fn completion(id: usize) -> Arc<TestCompletion> {
+        Arc::new(TestCompletion {
+            id,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn device_dependencies_do_not_wait_on_host_and_writers_cover_prior_access() {
+        let buffer = buffer();
+        let queue = TestQueue::default();
+        let writer = completion(1);
+        let first_reader = completion(2);
+        let second_reader = completion(3);
+        let next_writer = completion(4);
+        buffer
+            .device_write_with_completion(&queue, writer.clone(), |_, _| Ok(()))
+            .unwrap();
+        buffer
+            .device_read_with_completion(&queue, first_reader.clone(), |_, _| Ok(()))
+            .unwrap();
+        buffer
+            .device_read_with_completion(&queue, second_reader.clone(), |_, _| Ok(()))
+            .unwrap();
+        buffer
+            .device_write_with_completion(&queue, next_writer.clone(), |_, _| Ok(()))
+            .unwrap();
+        // Both readers depend on the writer, but not on each other. The next
+        // writer depends on the old writer and both independent readers.
+        assert_eq!(*queue.dependencies.lock().unwrap(), [1, 1, 1, 2, 3]);
+        for completion in [&writer, &first_reader, &second_reader, &next_writer] {
+            assert_eq!(completion.waits.load(Ordering::SeqCst), 0);
+        }
+        let pending = buffer.inner.pending.lock().unwrap();
+        assert!(pending.device_reads.is_empty());
+        assert_eq!(pending.device_writes.len(), 1);
+        drop(pending);
+        // The last writer transitively covers everything preceding it.
+        drop(buffer.read().unwrap());
+        assert_eq!(next_writer.waits.load(Ordering::SeqCst), 1);
+        assert_eq!(writer.waits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_read_waits_only_for_writer_even_with_queued_readers() {
+        let buffer = buffer();
+        let queue = TestQueue::default();
+        let writer = completion(1);
+        let reader = completion(2);
+        buffer
+            .device_write_with_completion(&queue, writer.clone(), |_, _| Ok(()))
+            .unwrap();
+        buffer
+            .device_read_with_completion(&queue, reader.clone(), |_, _| Ok(()))
+            .unwrap();
+        drop(buffer.read().unwrap());
+        assert_eq!(writer.waits.load(Ordering::SeqCst), 1);
+        assert_eq!(reader.waits.load(Ordering::SeqCst), 0);
+        drop(buffer.write().unwrap());
+        assert_eq!(reader.waits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn queue_wait_failure_preserves_dependencies_and_does_not_submit_copy() {
+        let buffer = buffer();
+        let queue = TestQueue::default();
+        let writer = completion(1);
+        let next_writer = completion(2);
+        buffer
+            .device_write_with_completion(&queue, writer.clone(), |_, _| Ok(()))
+            .unwrap();
+        queue.fail.store(true, Ordering::SeqCst);
+        let mut submitted = false;
+        assert!(
+            buffer
+                .device_write_with_completion(&queue, next_writer.clone(), |_, _| {
+                    submitted = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!submitted);
+        drop(buffer.read().unwrap());
+        assert_eq!(writer.waits.load(Ordering::SeqCst), 1);
+        assert_eq!(next_writer.waits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn failed_enqueue_preserves_old_and_new_completion_for_host_recovery() {
+        let buffer = buffer();
+        let queue = TestQueue::default();
+        let writer = completion(1);
+        let next_writer = completion(2);
+        buffer
+            .device_write_with_completion(&queue, writer.clone(), |_, _| Ok(()))
+            .unwrap();
+        assert!(
+            buffer
+                .device_write_with_completion(&queue, next_writer.clone(), |_, _| {
+                    Err(Error::HostBufferError {
+                        source: "failure after partial enqueue".into(),
+                    })
+                })
+                .is_err()
+        );
+        drop(buffer.read().unwrap());
+        assert_eq!(writer.waits.load(Ordering::SeqCst), 1);
+        assert_eq!(next_writer.waits.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -525,16 +742,18 @@ mod tests {
         assert_eq!(completion.waits.load(Ordering::SeqCst), 4);
     }
 
-    #[cfg(feature = "trtx-runtime")]
     #[test]
     fn submission_error_still_retains_completion_for_partial_work() {
         let buffer = buffer();
         let completion = Arc::new(TestCompletion::default());
-        let submitted = buffer.device_write_with_completion(completion.clone(), |_| {
-            Err(Error::HostBufferError {
-                source: "submission failed after enqueue".into(),
-            })
-        });
+        struct HostQueue;
+        impl TransferQueue for HostQueue {}
+        let submitted =
+            buffer.device_write_with_completion(&HostQueue, completion.clone(), |_, _| {
+                Err(Error::HostBufferError {
+                    source: "submission failed after enqueue".into(),
+                })
+            });
         assert!(submitted.is_err());
         assert_eq!(completion.waits.load(Ordering::SeqCst), 0);
         drop(buffer.read().unwrap());

@@ -69,12 +69,16 @@ Transfers require that original `MLContext`; another context rejects the buffer.
 
 Pass `&buffer` to the usual `read_tensor` and `write_tensor` methods. Access its bytes with
 `buffer.read()?` or `buffer.write()?`, releasing the guard before submitting a transfer.
-Host reads wait for device writes; host writes wait for device reads and writes. Buffer
-reuse for a conflicting device transfer can also wait for previous access. TensorRT
+Host reads wait for device writes; host writes wait for device reads and writes. Reusing
+a buffer for another device transfer inserts CUDA stream waits on conflicting prior
+access, without synchronizing the CPU. Independent uploads from the same buffer can run
+concurrently. Host guards prevent submission while host references are exposed. TensorRT
 retains pending buffers, reaps completed records on subsequent buffer transfers, and
 drains transfers before freeing device tensors at context shutdown. Deferred transfer
-errors surface when host access waits for completion. Ordinary slices remain supported and can be reused as soon as the
-transfer call returns. Other backends use ordinary host allocations and synchronous
+errors surface when host access waits for completion. If a submission fails before its
+event is recorded, conflicting reuse is rejected; acquire and release `buffer.write()?`
+to drain the previous work before retrying. Ordinary slices remain supported and can
+be reused as soon as the transfer call returns. Other backends use ordinary host allocations and synchronous
 transfers through the same API.
 
 ## Options

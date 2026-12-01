@@ -877,6 +877,8 @@ impl<'context> MLContext<'context> {
     /// through [`HostBuffer::read`] or [`HostBuffer::write`], which synchronize with
     /// conflicting device work. TensorRT queues host buffer transfers; other
     /// backends finish the transfer before returning.
+    /// Conflicting TensorRT transfers are ordered with device-side event waits;
+    /// enqueueing a transfer does not wait on the CPU for earlier buffer transfers.
     /// A buffer from another context returns [`Error::HostBufferContextMismatch`].
     /// <https://www.w3.org/TR/webnn/#api-mlcontext-readtensor>
     #[tracing::instrument(skip_all, err, level = "debug", fields(
@@ -923,6 +925,7 @@ impl<'context> MLContext<'context> {
     /// goes through [`HostBuffer::write`], which synchronizes with device work.
     /// TensorRT queues host buffer transfers; other backends finish them before
     /// returning. A buffer from another context returns [`Error::HostBufferContextMismatch`].
+    /// TensorRT inserts device-side waits for conflicting prior buffer transfers.
     /// <https://www.w3.org/TR/webnn/#api-mlcontext-writetensor>
     #[tracing::instrument(skip_all, err, level = "debug", fields(
         tensor_id = tensor.id, data_type = ?tensor.data_type(), shape = ?tensor.shape(),
