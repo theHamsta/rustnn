@@ -68,8 +68,14 @@ one ordered timeline per host buffer, including uploads that could otherwise ove
 Access bytes with `buffer.read(&context)?` or `buffer.write(&mut context)?`. These
 calls synchronize the host tensor's stream, and the returned guards borrow the
 context. Release guards before submitting any further work through that context,
-even work involving other buffers. Unlike the handle, the allocation remains alive
-until context destruction. Dropping the last handle does not release storage.
+even work involving other buffers. Dropping the last handle makes the allocation
+eligible for collection without waiting on the CPU. The context collects unused
+buffers before tensor and host-buffer creation, dispatch, and tensor reads and writes.
+It queries each eligible buffer's stream and frees pinned storage only after its
+copies have finished; busy allocations remain pending. Call
+`context.rustnn_collect_host_buffers()?` to collect while otherwise idle; it returns
+the number of allocations freed. Context destruction waits for remaining transfers
+before freeing their allocations.
 Foreign contexts reject the handle. Borrowed slice transfers and other backends
 remain synchronous; other backends allocate ordinary CPU host tensors.
 

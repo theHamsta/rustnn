@@ -119,7 +119,11 @@ to compare buffering depths. `--disable-pipelining` also selects one slot and wa
 after every inference.
 Fill a buffer with `buffer.write(&mut context)?` and inspect results with
 `buffer.read(&context)?`. Guards borrow the context, so release them before the next
-submission. Host allocations live until the context is dropped.
+submission. Dropping the last buffer handle makes its allocation eligible for
+collection once transfers finish. Collection runs before tensor and host-buffer
+creation, dispatch, and tensor reads and writes. To collect while otherwise idle,
+call `context.rustnn_collect_host_buffers()?`; it returns the number of allocations
+freed and leaves busy TensorRT buffers pending without waiting for transfers.
 
 
 ### Save and reload a graph

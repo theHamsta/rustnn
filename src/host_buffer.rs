@@ -4,7 +4,8 @@
 //! ID handles for host tensors owned by an execution backend.
 //!
 //! Create buffers with [`MLContext::rustnn_create_host_buffer`]. CPU access borrows
-//! the creating context, which owns storage until context destruction.
+//! the creating context. Dropping the last handle makes storage eligible for
+//! collection once its queued transfers finish.
 //! TensorRT host tensors own pinned memory and a dedicated CUDA
 //! stream which orders every access to the allocation.
 
@@ -13,20 +14,23 @@ use crate::{
     mlcontext::MLContext,
 };
 use std::{
+    collections::BTreeMap,
     fmt,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 /// Cloneable ID handle to a host tensor owned by its creating context.
 ///
-/// Clones identify the same allocation. Storage is retained until the context is
-/// dropped, even if all handles are dropped earlier. A handle may outlive its
-/// context, but cannot access storage through another context.
+/// Clones identify the same allocation and share a lifetime token. Dropping the
+/// last handle does not wait: the context collects its storage after pending
+/// transfers finish. See [`MLContext::rustnn_collect_host_buffers`]. A handle may
+/// outlive its context, but cannot access storage through another context.
 #[derive(Clone, Debug)]
 pub struct HostBuffer {
     pub(crate) id: usize,
     context: Arc<()>,
+    _lifetime: Arc<()>,
     len: usize,
 }
 
@@ -54,8 +58,13 @@ impl DerefMut for HostBufferWriteGuard<'_> {
 }
 
 impl HostBuffer {
-    pub(crate) fn new(id: usize, context: Arc<()>, len: usize) -> Self {
-        Self { id, context, len }
+    pub(crate) fn new(id: usize, context: Arc<()>, len: usize, lifetime: Arc<()>) -> Self {
+        Self {
+            id,
+            context,
+            len,
+            _lifetime: lifetime,
+        }
     }
     pub(crate) fn validate_context(&self, context: &Arc<()>) -> Result<()> {
         if !Arc::ptr_eq(&self.context, context) {
@@ -117,6 +126,13 @@ pub(crate) enum HostTensorStorage {
     Cuda(crate::backends::trtx::HostTensor),
 }
 impl HostTensorStorage {
+    fn try_reclaim(&mut self) -> Result<bool> {
+        match self {
+            Self::Cpu(_) => Ok(true),
+            #[cfg(feature = "trtx-runtime")]
+            Self::Cuda(tensor) => tensor.try_reclaim(),
+        }
+    }
     pub(crate) fn read(&self) -> Result<&[u8]> {
         match self {
             Self::Cpu(data) => Ok(data),
@@ -135,42 +151,88 @@ impl HostTensorStorage {
 
 /// Backend-owned host tensor table. IDs are stable and never reused.
 #[derive(Default)]
-pub(crate) struct HostTensorStore(Vec<Option<HostTensorStorage>>);
+pub(crate) struct HostTensorStore {
+    entries: BTreeMap<usize, HostTensorEntry>,
+    next_id: usize,
+}
+struct HostTensorEntry {
+    storage: Option<HostTensorStorage>,
+    lifetime: Weak<()>,
+}
 impl fmt::Debug for HostTensorStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostTensorStore")
-            .field("len", &self.0.len())
+            .field("len", &self.entries.len())
             .finish()
     }
 }
 impl HostTensorStore {
-    pub(crate) fn insert(&mut self, storage: HostTensorStorage) -> usize {
-        let id = self.0.len();
-        self.0.push(Some(storage));
+    pub(crate) fn insert(&mut self, storage: HostTensorStorage, lifetime: &Arc<()>) -> usize {
+        let id = self.next_id;
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("host buffer ID overflow");
+        self.entries.insert(
+            id,
+            HostTensorEntry {
+                storage: Some(storage),
+                lifetime: Arc::downgrade(lifetime),
+            },
+        );
         id
     }
+    pub(crate) fn collect(&mut self) -> Result<usize> {
+        let before = self.entries.len();
+        let mut failure = None;
+        // Removing map entries also releases their metadata, without retaining
+        // tombstones or scanning IDs whose allocations were already collected.
+        self.entries.retain(|_, entry| {
+            // No public Weak references exist, so zero strong owners cannot
+            // become nonzero again. Mutable context access excludes host guards
+            // and new transfers while we query and release the allocation.
+            if failure.is_some() || entry.lifetime.strong_count() != 0 {
+                return true;
+            }
+            match entry.storage.as_mut().map(HostTensorStorage::try_reclaim) {
+                Some(Ok(idle)) => !idle,
+                Some(Err(error)) => {
+                    failure = Some(error);
+                    true
+                }
+                None => true,
+            }
+        });
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(before - self.entries.len()),
+        }
+    }
     fn get(&self, id: usize) -> Result<&HostTensorStorage> {
-        self.0
-            .get(id)
-            .and_then(Option::as_ref)
+        self.entries
+            .get(&id)
+            .and_then(|entry| entry.storage.as_ref())
             .ok_or_else(missing_tensor)
     }
     pub(crate) fn get_mut(&mut self, id: usize) -> Result<&mut HostTensorStorage> {
-        self.0
-            .get_mut(id)
-            .and_then(Option::as_mut)
+        self.entries
+            .get_mut(&id)
+            .and_then(|entry| entry.storage.as_mut())
             .ok_or_else(missing_tensor)
     }
     // Synchronous fallback temporarily owns storage so it can call other backend
     // methods without aliasing a mutable borrow of its host tensor table.
     pub(crate) fn take(&mut self, id: usize) -> Result<HostTensorStorage> {
-        self.0
-            .get_mut(id)
-            .and_then(Option::take)
+        self.entries
+            .get_mut(&id)
+            .and_then(|entry| entry.storage.take())
             .ok_or_else(missing_tensor)
     }
     pub(crate) fn put(&mut self, id: usize, storage: HostTensorStorage) {
-        self.0[id] = Some(storage);
+        self.entries
+            .get_mut(&id)
+            .expect("host tensor entry")
+            .storage = Some(storage);
     }
     #[cfg(feature = "trtx-runtime")]
     pub(crate) fn cuda_mut(&mut self, id: usize) -> Result<&mut crate::backends::trtx::HostTensor> {

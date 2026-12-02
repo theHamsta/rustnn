@@ -81,6 +81,58 @@ fn burn_backend_host_tensors_and_typed_slices() {
 
 #[cfg(feature = "burn-cpu-runtime")]
 #[test]
+fn host_buffer_collection_follows_last_handle_and_context_guards() {
+    let mut context = context(Backend::BurnCpu).unwrap();
+    let buffer = context.rustnn_create_host_buffer(16).unwrap();
+    let clone = buffer.clone();
+    drop(buffer);
+    assert_eq!(context.rustnn_collect_host_buffers().unwrap(), 0);
+    clone.write(&mut context).unwrap().fill(7);
+    // A guard borrows the context, so the final handle can disappear while
+    // the bytes remain borrowed. Collection requires that borrow to end first.
+    {
+        let guard = clone.read(&context).unwrap();
+        std::thread::spawn(move || drop(clone)).join().unwrap();
+        assert_eq!(&*guard, &[7; 16]);
+    }
+    assert_eq!(context.rustnn_collect_host_buffers().unwrap(), 1);
+    assert_eq!(context.rustnn_collect_host_buffers().unwrap(), 0);
+}
+
+#[cfg(feature = "burn-cpu-runtime")]
+#[test]
+fn mutable_context_operations_collect_unused_host_buffers() {
+    let mut context = context(Backend::BurnCpu).unwrap();
+    let descriptor = MLTensorDescriptor::new(MLOperandDataType::Uint8, vec![16])
+        .to_readable()
+        .to_writable();
+    drop(context.rustnn_create_host_buffer(16).unwrap());
+    let tensor = context.create_tensor(&descriptor).unwrap();
+    assert_eq!(context.rustnn_collect_host_buffers().unwrap(), 0);
+
+    // Moving the last handle into a transfer keeps it alive through submission.
+    let upload = context.rustnn_create_host_buffer(16).unwrap();
+    upload.write(&mut context).unwrap().fill(9);
+    context.write_tensor(&tensor, upload).unwrap();
+    assert_eq!(context.rustnn_collect_host_buffers().unwrap(), 1);
+    let mut output = [0u8; 16];
+    context.read_tensor(&tensor, &mut output).unwrap();
+    assert_eq!(output, [9; 16]);
+
+    drop(context.rustnn_create_host_buffer(16).unwrap());
+    let download = context.rustnn_create_host_buffer(16).unwrap();
+    // Creating another buffer collected the previous allocation, and its own
+    // live token prevents collection while it is used as a transfer target.
+    context.read_tensor(&tensor, download.clone()).unwrap();
+    assert_eq!(&*download.read(&context).unwrap(), &[9; 16]);
+    assert_eq!(context.rustnn_collect_host_buffers().unwrap(), 0);
+    drop(download);
+    context.read_tensor(&tensor, &mut output).unwrap();
+    assert_eq!(context.rustnn_collect_host_buffers().unwrap(), 0);
+}
+
+#[cfg(feature = "burn-cpu-runtime")]
+#[test]
 fn handles_reject_foreign_contexts_even_after_creator_drops() {
     let mut first = context(Backend::BurnCpu).unwrap();
     let mut second = context(Backend::BurnCpu).unwrap();

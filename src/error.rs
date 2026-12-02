@@ -271,7 +271,7 @@ pub fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 #[derive(Debug, Error)]
 #[allow(missing_docs)]
 pub enum Error {
-    /// Host tensor allocation, lookup or timeline synchronization failed.
+    /// Host tensor allocation, lookup, collection or timeline synchronization failed.
     #[error("Host buffer error: {source}")]
     HostBufferError {
         source: Box<dyn std::error::Error + Send + Sync>,

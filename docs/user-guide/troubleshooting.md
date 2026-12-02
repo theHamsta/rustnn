@@ -3,8 +3,12 @@
 `HostBufferContextMismatch` means a host buffer ID was used with a different context
 from the one that allocated it. Create and access the buffer through the same
 `MLContext`. A handle may outlive that context, but its storage cannot be accessed
-through another context. `HostBufferError` reports allocation, lookup or timeline
+through another context. `HostBufferError` reports allocation, lookup, collection or timeline
 synchronization failures; failed synchronization returns no host reference.
+Collection failures retain the affected allocation. Because collection also runs
+before tensor and host-buffer creation, dispatch, and tensor transfers, a stream
+query error can surface during those calls. Idle contexts can reclaim released
+buffers with `context.rustnn_collect_host_buffers()?` without waiting for transfers.
 
 
 Errors you are likely to meet, what causes them, and where to look. Error types are described

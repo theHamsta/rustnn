@@ -331,6 +331,27 @@ pub(crate) struct HostTensor {
 unsafe impl Send for HostTensor {}
 unsafe impl Sync for HostTensor {}
 impl HostTensor {
+    pub(crate) fn try_reclaim(&mut self) -> crate::error::Result<bool> {
+        let query = (|| {
+            self.stream.context().bind_to_thread()?;
+            // SAFETY: This stream belongs to the allocation and is retained by
+            // the context. Collection has exclusive access and no handles remain.
+            match unsafe { sys::cuStreamQuery(self.stream.cu_stream()) } {
+                sys::CUresult::CUDA_SUCCESS => Ok(true),
+                sys::CUresult::CUDA_ERROR_NOT_READY => Ok(false),
+                error => Err(DriverError(error)),
+            }
+        })();
+        let idle = query.map_err(|source| Error::HostBufferError {
+            source: Box::new(source),
+        })?;
+        if idle {
+            // All copies have finished, so free pinned storage without a stream
+            // synchronization. Drop below sees None and only releases the stream.
+            drop(self.memory.take());
+        }
+        Ok(idle)
+    }
     fn new(context: &Arc<CudaContext>, len: usize) -> Result<Self, DriverError> {
         let stream = context.new_stream()?;
         // SAFETY: Initialize every byte immediately, before exposing storage.
@@ -374,6 +395,9 @@ impl HostTensor {
 }
 impl Drop for HostTensor {
     fn drop(&mut self) {
+        if self.memory.is_none() {
+            return;
+        }
         if let Err(error) = self.stream.synchronize() {
             log::error!("Cannot free pinned host tensor with unresolved GPU work: {error}");
             // CUDA may still reference this allocation. Retain its owning CUDA
@@ -886,13 +910,19 @@ impl<'context> MLBackendContext<'context> for TrtxContext<'context> {
     fn host_tensors_mut(&mut self) -> &mut crate::host_buffer::HostTensorStore {
         &mut self.host_tensors
     }
-    fn create_host_buffer(&mut self, byte_length: usize) -> crate::error::Result<usize> {
+    fn create_host_buffer(
+        &mut self,
+        byte_length: usize,
+        lifetime: &Arc<()>,
+    ) -> crate::error::Result<usize> {
         let host = HostTensor::new(&self.cuda_ctx, byte_length).map_err(|source| {
             Error::HostBufferError {
                 source: source.into(),
             }
         })?;
-        Ok(self.host_tensors.insert(HostTensorStorage::Cuda(host)))
+        Ok(self
+            .host_tensors
+            .insert(HostTensorStorage::Cuda(host), lifetime))
     }
     fn read_host_buffer(
         &mut self,
@@ -1409,8 +1439,9 @@ mod tests {
             context.write_tensor(&tensor, &[value; 16]).unwrap();
             tensors.push(tensor);
         }
-        let id = context.create_host_buffer(16).unwrap();
-        let buffer = HostBuffer::new(id, Arc::new(()), 16);
+        let lifetime = Arc::new(());
+        let id = context.create_host_buffer(16, &lifetime).unwrap();
+        let buffer = HostBuffer::new(id, Arc::new(()), 16, lifetime);
         context
             .host_tensors
             .get_mut(id)
@@ -1429,9 +1460,9 @@ mod tests {
                 context.read_host_buffer(&tensors[2], &buffer)?;
                 context.read_host_buffer(&tensors[1], &buffer)
             })();
-            // Handles do not own storage, so dropping the last handle cannot
-            // release pinned memory or wait for the still-blocked timeline.
+            // Dropping the last handle never waits for the blocked timeline.
             drop(buffer);
+            assert_eq!(context.host_tensors.collect().unwrap(), 0);
             sender.send((context, tensors, id, result)).unwrap();
         });
         let returned = receiver.recv_timeout(Duration::from_secs(10));
@@ -1445,6 +1476,8 @@ mod tests {
             context.host_tensors.get_mut(id).unwrap().write().unwrap(),
             &[3; 16]
         );
+        assert_eq!(context.host_tensors.collect().unwrap(), 1);
+        assert!(context.host_tensors.get_mut(id).is_err());
         for index in [1, 3] {
             let mut output = [0; 16];
             context.read_tensor(&tensors[index], &mut output).unwrap();

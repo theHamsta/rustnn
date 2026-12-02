@@ -101,10 +101,11 @@ pub(crate) trait ListDevices {
 pub(crate) trait MLBackendContext<'context>: std::fmt::Debug + Send + Sync {
     fn host_tensors(&self) -> &HostTensorStore;
     fn host_tensors_mut(&mut self) -> &mut HostTensorStore;
-    fn create_host_buffer(&mut self, byte_length: usize) -> Result<usize> {
-        Ok(self.host_tensors_mut().insert(HostTensorStorage::Cpu(
-            vec![0; byte_length].into_boxed_slice(),
-        )))
+    fn create_host_buffer(&mut self, byte_length: usize, lifetime: &Arc<()>) -> Result<usize> {
+        Ok(self.host_tensors_mut().insert(
+            HostTensorStorage::Cpu(vec![0; byte_length].into_boxed_slice()),
+            lifetime,
+        ))
     }
     fn read_host_buffer(&mut self, tensor: &MLTensor, buffer: &HostBuffer) -> Result<()> {
         let mut storage = self.host_tensors_mut().take(buffer.id)?;
@@ -783,6 +784,7 @@ impl<'context> MLContext<'context> {
         )
     )]
     pub fn create_tensor(&mut self, descriptor: &MLTensorDescriptor) -> Result<MLTensor> {
+        self.rustnn_collect_host_buffers()?;
         let tensor = self.backend.create_tensor(descriptor)?;
         tracing::debug!(tensor_id = tensor.id);
         Ok(tensor)
@@ -790,18 +792,38 @@ impl<'context> MLContext<'context> {
 
     /// Allocate a zeroed host tensor owned by this backend (rustnn extension).
     ///
-    /// The returned ID handle contains no allocation. Storage is retained until
-    /// context destruction. TensorRT uses CUDA pinned memory and a dedicated
+    /// The returned ID handle contains no allocation. Dropping its last clone
+    /// makes storage eligible for [`Self::rustnn_collect_host_buffers`].
+    /// TensorRT uses CUDA pinned memory and a dedicated
     /// stream for each host tensor. Other backends use ordinary CPU memory.
     /// Use [`HostBuffer::read`] and [`HostBuffer::write`] with this context for
     /// synchronized host access. Foreign contexts reject the handle.
     pub fn rustnn_create_host_buffer(&mut self, byte_length: usize) -> Result<HostBuffer> {
-        let id = self.backend.create_host_buffer(byte_length)?;
+        self.rustnn_collect_host_buffers()?;
+        let lifetime = Arc::new(());
+        let id = self.backend.create_host_buffer(byte_length, &lifetime)?;
         Ok(HostBuffer::new(
             id,
             self.host_buffer_context.clone(),
             byte_length,
+            lifetime,
         ))
+    }
+
+    /// Reclaim host buffers with no remaining handles and no pending transfers.
+    ///
+    /// Returns the number of allocations freed during this call (rustnn extension).
+    /// TensorRT queries each eligible buffer's stream without waiting for GPU work;
+    /// busy buffers remain pending until a later collection or context destruction.
+    /// A stream query failure returns [`Error::HostBufferError`] and retains that
+    /// allocation. Allocations collected before the failure remain freed.
+    ///
+    /// Collection also runs before tensor and host-buffer creation, dispatch, and
+    /// tensor reads and writes. Call this method explicitly to reclaim memory while
+    /// otherwise idle. Handles contain no reference to the context; dropping them
+    /// never runs CUDA cleanup. Host guards borrow the context, excluding collection.
+    pub fn rustnn_collect_host_buffers(&mut self) -> Result<usize> {
+        self.backend.host_tensors_mut().collect()
     }
 
     /// Not implemented: dropping the context releases it. <https://www.w3.org/TR/webnn/#api-mlcontext-destroy>
@@ -851,6 +873,7 @@ impl<'context> MLContext<'context> {
         outputs: &MLNamedTensors,
     ) -> crate::error::Result<()> {
         // The span carries the bindings with their ids; only the graph is extra here.
+        self.rustnn_collect_host_buffers()?;
         trace!("Dispatch {graph:?}");
         //https://www.w3.org/TR/webnn/#dom-mlcontext-dispatch
         // spec: 4. If allTensors contains any duplicate items, then throw a TypeError.
@@ -887,6 +910,7 @@ impl<'context> MLContext<'context> {
         destination: impl IntoReadBuffer<'a>,
     ) -> Result<()> {
         let destination = destination.into_read_buffer();
+        self.rustnn_collect_host_buffers()?;
         let byte_length = match &destination {
             ReadBuffer::Borrowed(data) => data.len(),
             ReadBuffer::Shared(buffer) => {
@@ -933,6 +957,7 @@ impl<'context> MLContext<'context> {
         source: impl IntoWriteBuffer<'a>,
     ) -> Result<()> {
         let source = source.into_write_buffer();
+        self.rustnn_collect_host_buffers()?;
         let byte_length = match &source {
             WriteBuffer::Borrowed(data) => data.len(),
             WriteBuffer::Shared(buffer) => {

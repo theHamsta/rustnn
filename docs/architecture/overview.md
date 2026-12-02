@@ -126,9 +126,16 @@ backends.
 ## Backend-owned host tensors
 
 `HostBuffer` (`src/host_buffer.rs`) contains an ID, byte length and context identity.
-Each backend owns its host tensor table; dropping handles does not free allocations.
+Each backend owns its host tensor table. Handles share a per-buffer `Arc<()>` lifetime
+token, and the table keeps a `Weak<()>`. After the last handle is dropped, mutable
+context operations collect allocations whose transfers have finished. Explicit
+`MLContext::rustnn_collect_host_buffers` also runs collection while otherwise idle.
+IDs are never reused; collection scans only retained allocations.
 Host guards borrow the context, preventing submission or destruction while slices
 are exposed. TensorRT host tensors use `PinnedHostSlice<u8>` and a dedicated CUDA
 stream. Copies merge device and host timelines using GPU event waits in both
 directions. Host access drains the host stream; no generic completion registry or
-transfer ownership queue is needed. Other backends use synchronous CPU storage.
+transfer ownership queue is needed. Collection queries the stream without waiting
+and leaves busy allocations pending; context destruction synchronizes remaining
+allocations. Other backends use synchronous CPU storage and can reclaim unused
+buffers immediately during collection.
